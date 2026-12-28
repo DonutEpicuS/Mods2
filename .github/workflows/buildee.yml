@@ -1,0 +1,22 @@
+name: Build MusicBox3
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.8
+      - run: unzip -o musicbox3-source.zip -d mod
+      - run: gradle build --no-daemon
+        working-directory: mod
+      - run: gh release create "build-${{ github.run_number }}" mod/build/libs/*.jar -R "$GITHUB_REPOSITORY" -t "MusicBox3 build ${{ github.run_number }}" -n "Download the jar below"
+        env:
+          GH_TOKEN: ${{ github.token }}
