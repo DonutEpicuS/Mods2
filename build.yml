@@ -1,0 +1,1009 @@
+name: Build mod
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+      - name: Write mod files
+        run: |
+          mkdir -p src/main/java/remnant src/main/resources/META-INF
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  gradlePluginPortal()
+                  maven { url = 'https://maven.minecraftforge.net/' }
+              }
+          }
+          rootProject.name = 'remnant-inventory'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'java'
+              id 'net.minecraftforge.gradle' version '[6.0,6.2)'
+          }
+          version = '1.3'
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+          minecraft {
+              mappings channel: 'official', version: '1.20.1'
+          }
+          dependencies {
+              minecraft 'net.minecraftforge:forge:1.20.1-47.3.0'
+          }
+          jar.finalizedBy 'reobfJar'
+          EOF
+          cat > src/main/resources/META-INF/mods.toml <<'EOF'
+          modLoader="javafml"
+          loaderVersion="[47,)"
+          license="MIT"
+          [[mods]]
+          modId="remnant"
+          version="1.3"
+          displayName="R.E.M.NANT"
+          EOF
+          echo '{"pack":{"pack_format":15,"description":"REMNANT"}}' > src/main/resources/pack.mcmeta
+          cat > src/main/java/remnant/Remnant.java <<'EOF'
+          package remnant;
+
+          import java.util.*;
+          import java.util.function.Supplier;
+          import net.minecraft.nbt.*;
+          import net.minecraft.network.FriendlyByteBuf;
+          import net.minecraft.resources.ResourceLocation;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.world.entity.item.ItemEntity;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.item.*;
+          import net.minecraft.world.level.GameRules;
+          import net.minecraftforge.common.MinecraftForge;
+          import net.minecraftforge.event.TickEvent;
+          import net.minecraftforge.event.entity.living.LivingDeathEvent;
+          import net.minecraftforge.event.entity.player.EntityItemPickupEvent;
+          import net.minecraftforge.event.entity.player.PlayerEvent;
+          import net.minecraftforge.eventbus.api.EventPriority;
+          import net.minecraftforge.eventbus.api.SubscribeEvent;
+          import net.minecraftforge.fml.common.Mod;
+          import net.minecraftforge.network.NetworkEvent;
+          import net.minecraftforge.network.NetworkRegistry;
+          import net.minecraftforge.network.PacketDistributor;
+          import net.minecraftforge.network.simple.SimpleChannel;
+          import net.minecraftforge.registries.ForgeRegistries;
+
+          @Mod("remnant")
+          public class Remnant {
+              public static final SimpleChannel NET = NetworkRegistry.newSimpleChannel(
+                  new ResourceLocation("remnant", "main"), () -> "1", "1"::equals, "1"::equals);
+              public static CompoundTag clientData = new CompoundTag();
+              public static volatile boolean slow = false;
+
+              public record Sync(CompoundTag tag) {}
+              public record Act(int type, String tab, int index) {}
+
+              public Remnant() {
+                  NET.registerMessage(0, Sync.class,
+                      (m, b) -> b.writeNbt(m.tag()),
+                      b -> new Sync(b.readNbt()),
+                      (Sync m, Supplier<NetworkEvent.Context> c) -> {
+                          c.get().enqueueWork(() -> clientData = m.tag());
+                          c.get().setPacketHandled(true);
+                      });
+                  NET.registerMessage(1, Act.class,
+                      (Act m, FriendlyByteBuf b) -> { b.writeInt(m.type()); b.writeUtf(m.tab()); b.writeInt(m.index()); },
+                      b -> new Act(b.readInt(), b.readUtf(), b.readInt()),
+                      (Act m, Supplier<NetworkEvent.Context> c) -> {
+                          ServerPlayer p = c.get().getSender();
+                          c.get().enqueueWork(() -> { if (p != null) act(p, m); });
+                          c.get().setPacketHandled(true);
+                      });
+                  MinecraftForge.EVENT_BUS.register(this);
+              }
+
+              // inventory indexes: 0 main hand, 1-5 wheel, 9-18 bag, 40 offhand
+              public static boolean allowed(int i) {
+                  return i <= 5 || (i >= 9 && i <= 18) || i == 40;
+              }
+
+              public static String tabOf(ItemStack s) {
+                  if (s.isEmpty()) return null;
+                  if (s.is(Items.WRITTEN_BOOK)) return "books";
+                  if ("locks:key".equals(String.valueOf(ForgeRegistries.ITEMS.getKey(s.getItem())))) return "keys";
+                  return null;
+              }
+
+              static boolean auto(ItemStack s) {
+                  return tabOf(s) != null && !(s.hasTag() && s.getTag().getBoolean("RemnantOut"));
+              }
+
+              static CompoundTag data(Player p) {
+                  CompoundTag root = p.getPersistentData();
+                  CompoundTag kept = root.getCompound(Player.PERSISTED_NBT_TAG);
+                  root.put(Player.PERSISTED_NBT_TAG, kept);
+                  CompoundTag d = kept.getCompound("remnant");
+                  kept.put("remnant", d);
+                  return d;
+              }
+
+              static ListTag list(Player p, String tab) {
+                  CompoundTag d = data(p);
+                  ListTag l = d.getList(tab, Tag.TAG_COMPOUND);
+                  d.put(tab, l);
+                  return l;
+              }
+
+              static void sync(ServerPlayer p) {
+                  NET.send(PacketDistributor.PLAYER.with(() -> p), new Sync(data(p).copy()));
+              }
+
+              static void store(ServerPlayer p, ItemStack s) {
+                  if (s.hasTag()) s.getTag().remove("RemnantOut");
+                  list(p, tabOf(s)).add(s.save(new CompoundTag()));
+                  sync(p);
+              }
+
+              // puts as much as fits into allowed slots; the rest stays in s
+              static void insert(Player p, ItemStack s) {
+                  Inventory inv = p.getInventory();
+                  for (int pass = 0; pass < 2; pass++) {
+                      for (int i = 0; i <= 40 && !s.isEmpty(); i++) {
+                          if (!allowed(i)) continue;
+                          ItemStack there = inv.getItem(i);
+                          if (pass == 0 && !there.isEmpty() && ItemStack.isSameItemSameTags(there, s)) {
+                              int n = Math.min(s.getCount(), there.getMaxStackSize() - there.getCount());
+                              there.grow(n);
+                              s.shrink(n);
+                          } else if (pass == 1 && there.isEmpty() && i != 40) {
+                              inv.setItem(i, s.split(s.getMaxStackSize()));
+                          }
+                      }
+                  }
+              }
+
+              static void act(ServerPlayer p, Act m) {
+                  if (m.type() == 1) {
+                      ItemStack c = p.containerMenu.getCarried();
+                      if (tabOf(c) == null) return;
+                      store(p, c.copy());
+                      p.containerMenu.setCarried(ItemStack.EMPTY);
+                      p.containerMenu.broadcastChanges();
+                      return;
+                  }
+                  if (m.type() == 3) {
+                      if (!survival(p)) return;
+                      int[] ring = {0, 40, 1, 2, 3, 4, 5};
+                      Inventory inv = p.getInventory();
+                      ItemStack[] old = new ItemStack[7];
+                      for (int i = 0; i < 7; i++) old[i] = inv.getItem(ring[i]);
+                      for (int i = 0; i < 7; i++) inv.setItem(ring[i], old[Math.floorMod(i + m.index(), 7)]);
+                      p.inventoryMenu.broadcastChanges();
+                      return;
+                  }
+                  if (m.type() == 4) {
+                      ItemStack c = p.containerMenu.getCarried().copy();
+                      if (c.isEmpty() || !survival(p)) return;
+                      p.containerMenu.setCarried(ItemStack.EMPTY);
+                      if (tabOf(c) != null) {
+                          store(p, c);
+                      } else {
+                          insert(p, c);
+                          if (!c.isEmpty()) p.drop(c, false);
+                      }
+                      p.containerMenu.broadcastChanges();
+                      return;
+                  }
+                  if (!m.tab().equals("books") && !m.tab().equals("keys")) return;
+                  ListTag l = list(p, m.tab());
+                  if (m.index() < 0 || m.index() >= l.size()) return;
+                  CompoundTag entry = l.getCompound(m.index());
+                  if (m.type() == 0) {
+                      ItemStack s = ItemStack.of(entry);
+                      l.remove(m.index());
+                      s.getOrCreateTag().putBoolean("RemnantOut", true);
+                      insert(p, s);
+                      if (!s.isEmpty()) p.drop(s, false);
+                  } else if (m.type() == 2) {
+                      entry.putBoolean("fav", !entry.getBoolean("fav"));
+                      List<Tag> all = new ArrayList<>(l);
+                      all.sort(Comparator.comparing(t -> !((CompoundTag) t).getBoolean("fav")));
+                      l.clear();
+                      l.addAll(all);
+                  }
+                  sync(p);
+              }
+
+              // everything only runs in Adventure mode
+              static boolean survival(Player p) {
+                  return p instanceof ServerPlayer sp
+                      && sp.gameMode.getGameModeForPlayer() == net.minecraft.world.level.GameType.ADVENTURE;
+              }
+
+              @SubscribeEvent
+              public void pickup(EntityItemPickupEvent e) {
+                  if (!(e.getEntity() instanceof ServerPlayer p) || !survival(p)) return;
+                  e.setCanceled(true);
+                  ItemEntity item = e.getItem();
+                  ItemStack s = item.getItem().copy();
+                  int before = s.getCount();
+                  if (auto(s)) {
+                      store(p, s.copy());
+                      s.setCount(0);
+                  } else {
+                      insert(p, s);
+                  }
+                  int taken = before - s.getCount();
+                  if (taken <= 0) return;
+                  p.take(item, taken);
+                  if (s.isEmpty()) item.discard();
+                  else item.setItem(s);
+              }
+
+              @SubscribeEvent
+              public void playerTick(TickEvent.PlayerTickEvent e) {
+                  if (e.phase != TickEvent.Phase.END || !(e.player instanceof ServerPlayer p)
+                          || !survival(p) || !p.isAlive()) return;
+                  Inventory inv = p.getInventory();
+                  for (int i = 0; i <= 40; i++) {
+                      ItemStack s = inv.getItem(i);
+                      if (s.isEmpty()) continue;
+                      if (auto(s)) {
+                          store(p, s.copy());
+                          inv.setItem(i, ItemStack.EMPTY);
+                      } else if (!allowed(i)) {
+                          ItemStack moving = s.copy();
+                          inv.setItem(i, ItemStack.EMPTY);
+                          insert(p, moving);
+                          if (!moving.isEmpty()) p.drop(moving, false);
+                      }
+                  }
+              }
+
+              @SubscribeEvent(priority = EventPriority.LOWEST)
+              public void death(LivingDeathEvent e) {
+                  if (!(e.getEntity() instanceof ServerPlayer p) || !survival(p)
+                          || p.level().getGameRules().getBoolean(GameRules.RULE_KEEPINVENTORY)) return;
+                  for (String tab : new String[] {"books", "keys"}) {
+                      ListTag l = list(p, tab);
+                      for (int i = 0; i < l.size(); i++) p.drop(ItemStack.of(l.getCompound(i)), true);
+                      l.clear();
+                  }
+                  sync(p);
+              }
+
+              @SubscribeEvent
+              public void login(PlayerEvent.PlayerLoggedInEvent e) {
+                  if (e.getEntity() instanceof ServerPlayer p) sync(p);
+              }
+
+              @SubscribeEvent
+              public void respawn(PlayerEvent.PlayerRespawnEvent e) {
+                  if (e.getEntity() instanceof ServerPlayer p) sync(p);
+              }
+
+              @SubscribeEvent
+              public void serverTick(TickEvent.ServerTickEvent e) {
+                  if (e.phase == TickEvent.Phase.END && slow) {
+                      try { Thread.sleep(140); } catch (InterruptedException ignored) {}
+                  }
+              }
+          }
+          EOF
+          cat > src/main/java/remnant/InspectScreen.java <<'EOF'
+          package remnant;
+
+          import com.mojang.blaze3d.platform.Lighting;
+          import com.mojang.math.Axis;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.renderer.texture.OverlayTexture;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.item.ItemDisplayContext;
+          import net.minecraft.world.item.ItemStack;
+
+          public class InspectScreen extends Screen {
+              private final ItemStack item;
+              private float yaw = 25, pitch = -15, zoom = 1;
+
+              public InspectScreen(ItemStack item) {
+                  super(Component.literal("Inspect"));
+                  this.item = item;
+              }
+
+              @Override
+              public boolean isPauseScreen() { return false; }
+
+              private void corner(GuiGraphics g, int x, int y, int dx, int dy) {
+                  g.fill(Math.min(x, x + dx * 22), y, Math.max(x, x + dx * 22), y + 1, 0xFFD6A046);
+                  g.fill(x, Math.min(y, y + dy * 14), x + 1, Math.max(y, y + dy * 14), 0xFFD6A046);
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mx, int my, float pt) {
+                  g.fillGradient(0, 0, width, height, 0xE8100C06, 0xF4040504);
+                  corner(g, 12, 28, 1, 1);
+                  corner(g, width - 13, 46, -1, 1);
+                  corner(g, 12, height - 29, 1, -1);
+                  corner(g, width - 13, height - 29, -1, -1);
+
+                  g.pose().pushPose();
+                  g.pose().translate(width / 2f, height / 2f, 400);
+                  float size = height * 0.55f * zoom;
+                  g.pose().scale(size, -size, size);
+                  g.pose().mulPose(Axis.XP.rotationDegrees(pitch));
+                  g.pose().mulPose(Axis.YP.rotationDegrees(yaw));
+                  Lighting.setupFor3DItems();
+                  minecraft.getItemRenderer().renderStatic(item, ItemDisplayContext.FIXED, 15728880,
+                      OverlayTexture.NO_OVERLAY, g.pose(), g.bufferSource(), minecraft.level, 0);
+                  g.flush();
+                  g.pose().popPose();
+
+                  g.pose().pushPose();
+                  g.pose().translate(0, 0, 900);
+                  g.drawString(font, "ITEM_VIEW", 8, 8, 0xFFD6A046);
+                  g.drawCenteredString(font, item.getHoverName(), width / 2, height - 24, 0xFFD6A046);
+                  g.drawCenteredString(font, "DRAG TO TURN  /  SCROLL TO ZOOM", width / 2, height - 12, 0xFF6E5228);
+                  g.fill(width - 30, 22, width - 12, 40, 0xF0201808);
+                  g.renderOutline(width - 30, 22, 18, 18, 0xFFD6A046);
+                  g.drawCenteredString(font, "X", width - 21, 27, 0xFFD6A046);
+                  for (int y = 0; y < height; y += 3) g.fill(0, y, width, y + 1, 0x22000000);
+                  g.pose().popPose();
+              }
+
+              @Override
+              public boolean mouseClicked(double mx, double my, int button) {
+                  if (mx >= width - 30 && mx < width - 12 && my >= 22 && my < 40) onClose();
+                  return true;
+              }
+
+              @Override
+              public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {
+                  yaw += (float) dx * 1.5f;
+                  pitch += (float) dy * 1.5f;
+                  return true;
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double delta) {
+                  zoom = Math.max(0.4f, Math.min(2.5f, zoom + (float) delta * 0.12f));
+                  return true;
+              }
+
+              @Override
+              public boolean keyPressed(int key, int scan, int mods) {
+                  if (minecraft.options.keyInventory.matches(key, scan)) {
+                      onClose();
+                      return true;
+                  }
+                  return super.keyPressed(key, scan, mods);
+              }
+
+              @Override
+              public void onClose() {
+                  minecraft.setScreen(new RemnantScreen(false));
+              }
+          }
+          EOF
+          cat > src/main/java/remnant/Client.java <<'EOF'
+          package remnant;
+
+          import java.lang.reflect.Field;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.Timer;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+          import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+          import net.minecraft.client.player.LocalPlayer;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.inventory.Slot;
+          import net.minecraftforge.api.distmarker.Dist;
+          import net.minecraftforge.client.event.*;
+          import net.minecraftforge.client.gui.overlay.VanillaGuiOverlay;
+          import net.minecraftforge.event.TickEvent;
+          import net.minecraftforge.event.entity.living.LivingEvent;
+          import net.minecraftforge.eventbus.api.SubscribeEvent;
+          import net.minecraftforge.fml.common.Mod;
+
+          @Mod.EventBusSubscriber(modid = "remnant", value = Dist.CLIENT)
+          public class Client {
+              static float stamina = 100, lastHp = -1;
+              static int rest, held, lastFood = -1, hpShow, foodShow, airShow;
+              static boolean exhausted, pressed;
+              static int boost, miniShow, spinDir;
+              static long spinAt;
+
+              static void rotate(int dir) {
+                  net.minecraft.world.entity.player.Inventory inv = Minecraft.getInstance().player.getInventory();
+              int[] ring = {0, 40, 1, 2, 3, 4, 5};
+              net.minecraft.world.item.ItemStack[] old = new net.minecraft.world.item.ItemStack[7];
+              for (int i = 0; i < 7; i++) old[i] = inv.getItem(ring[i]);
+              for (int i = 0; i < 7; i++) inv.setItem(ring[i], old[Math.floorMod(i + dir, 7)]);
+              Remnant.NET.sendToServer(new Remnant.Act(3, "", dir));
+                  spinDir = dir;
+                  spinAt = System.currentTimeMillis();
+                  miniShow = 60;
+              }
+
+              static float spin() {
+                  float left = Math.max(0f, 1f - (System.currentTimeMillis() - spinAt) / 200f);
+              return spinDir * left * left * (3 - 2 * left);
+              }
+
+              static boolean active() {
+                  LocalPlayer p = Minecraft.getInstance().player;
+                  return p != null && Minecraft.getInstance().gameMode != null
+                      && Minecraft.getInstance().gameMode.getPlayerMode() == net.minecraft.world.level.GameType.ADVENTURE;
+              }
+
+              static void slowMotion(boolean on) {
+                  Minecraft mc = Minecraft.getInstance();
+                  boolean solo = mc.hasSingleplayerServer() && !mc.getSingleplayerServer().isPublished();
+                  on = on && solo;
+                  try {
+                      for (Field f : Minecraft.class.getDeclaredFields()) {
+                          if (f.getType() != Timer.class) continue;
+                          f.setAccessible(true);
+                          Object timer = f.get(mc);
+                          for (Field m : Timer.class.getDeclaredFields()) {
+                              m.setAccessible(true);
+                              if (m.getType() != float.class) continue;
+                              float v = m.getFloat(timer);
+                              if (v == (on ? 50f : 150f)) m.setFloat(timer, on ? 150f : 50f);
+                          }
+                      }
+                      Remnant.slow = on;
+                  } catch (Exception ex) {
+                      Remnant.slow = false;
+                  }
+              }
+
+              @SubscribeEvent
+              public static void tick(TickEvent.ClientTickEvent e) {
+                  Minecraft mc = Minecraft.getInstance();
+                  LocalPlayer p = mc.player;
+                  if (e.phase == TickEvent.Phase.START) {
+                      if (Remnant.slow && !(mc.screen instanceof RemnantScreen)) slowMotion(false);
+                      if (!active()) return;
+                      p.getInventory().selected = 0;
+                      for (KeyMapping k : mc.options.keyHotbarSlots) while (k.consumeClick()) {}
+                      while (mc.options.keyInventory.consumeClick()) pressed = true;
+                      if (!pressed || mc.screen != null) { pressed = false; held = 0; return; }
+                      if (!mc.options.keyInventory.isDown()) {
+                          mc.setScreen(new RemnantScreen(false));
+                          pressed = false;
+                          held = 0;
+                      } else if (++held >= 6) {
+                          mc.setScreen(new RemnantScreen(true));
+                          slowMotion(true);
+                          pressed = false;
+                          held = 0;
+                      }
+                      return;
+                  }
+                  if (p == null || mc.isPaused()) return;
+                  if (!active() || !p.isAlive()) { stamina = 100; exhausted = false; return; }
+                  if (p.isSprinting() && !exhausted) {
+                      stamina -= boost > 0 ? 0.3f : 0.4f;
+                      rest = 20;
+                  } else if (rest > 0) {
+                      rest--;
+                  } else {
+                      stamina += 1f;
+                  }
+                  stamina = Math.max(0, Math.min(100, stamina));
+                  if (stamina <= 0) exhausted = true;
+                  if (stamina > 50) exhausted = false;
+                  if (exhausted) p.setSprinting(false);
+
+                  float hp = p.getHealth();
+                  int food = p.getFoodData().getFoodLevel();
+                  if (hp != lastHp) hpShow = 60;
+                  if (food != lastFood || p.getMainHandItem().isEdible() || p.getOffhandItem().isEdible()) foodShow = 60;
+                  if (p.getAirSupply() < p.getMaxAirSupply()) airShow = 40;
+                  lastHp = hp;
+                  lastFood = food;
+                  if (boost > 0) boost--;
+                  if (miniShow > 0) miniShow--;
+                  if (hpShow > 0) hpShow--;
+                  if (foodShow > 0) foodShow--;
+                  if (airShow > 0) airShow--;
+              }
+
+              @SubscribeEvent
+              public static void jump(LivingEvent.LivingJumpEvent e) {
+                  LocalPlayer p = Minecraft.getInstance().player;
+                  if (p != null && e.getEntity() == p && p.isSprinting() && active())
+                      stamina = Math.max(0, stamina - 6);
+              }
+
+              @SubscribeEvent
+              public static void input(MovementInputUpdateEvent e) {
+                  if (!exhausted || !active() || e.getEntity() != Minecraft.getInstance().player) return;
+                  if (e.getInput().forwardImpulse > 0.79f) e.getInput().forwardImpulse = 0.79f;
+                  e.getEntity().setSprinting(false);
+              }
+
+              @SubscribeEvent
+              public static void scroll(InputEvent.MouseScrollingEvent e) {
+                  if (!active()) return;
+                  e.setCanceled(true);
+                  if (e.getScrollDelta() != 0) rotate(e.getScrollDelta() < 0 ? 1 : -1);
+              }
+
+              @SubscribeEvent
+              public static void ate(net.minecraftforge.event.entity.living.LivingEntityUseItemEvent.Finish e) {
+                  if (e.getEntity() == Minecraft.getInstance().player && e.getItem().isEdible()) boost = 400;
+              }
+
+              @SubscribeEvent
+              public static void vanillaHud(RenderGuiOverlayEvent.Pre e) {
+                  if (!active()) return;
+                  for (VanillaGuiOverlay o : new VanillaGuiOverlay[] {VanillaGuiOverlay.HOTBAR,
+                          VanillaGuiOverlay.PLAYER_HEALTH, VanillaGuiOverlay.FOOD_LEVEL,
+                          VanillaGuiOverlay.EXPERIENCE_BAR, VanillaGuiOverlay.ARMOR_LEVEL,
+                          VanillaGuiOverlay.AIR_LEVEL, VanillaGuiOverlay.ITEM_NAME}) {
+                      if (e.getOverlay() == o.type()) e.setCanceled(true);
+                  }
+              }
+
+              static void vbar(GuiGraphics g, int x, float value, float max, int light, int dark, String label) {
+                  int bottom = g.guiHeight() - 20;
+                  g.renderOutline(x - 2, bottom - 70, 13, 72, (light & 0x00FFFFFF) | 0x70000000);
+                  for (int i = 0; i < 10; i++) {
+                      int y = bottom - i * 7;
+                      float part = Math.max(0, Math.min(1, value / max * 10 - i));
+                      g.fill(x, y - 5, x + 9, y, 0xA0181210);
+                      if (part > 0) {
+                          g.fillGradient(x, y - Math.max(1, Math.round(5 * part)), x + 9, y, light, dark);
+                          g.fill(x, y - 1, x + 9, y, 0x50000000);
+                      }
+                  }
+                  g.drawCenteredString(Minecraft.getInstance().font, label, x + 5, bottom + 5, light);
+              }
+
+              static void bars(GuiGraphics g, boolean all, int center) {
+                  LocalPlayer p = Minecraft.getInstance().player;
+                  if (all || hpShow > 0) vbar(g, 8, p.getHealth(), p.getMaxHealth(), 0xFFFF5A48, 0xFF5E0C0C, "HP");
+                  if (all || foodShow > 0) vbar(g, 25, p.getFoodData().getFoodLevel(), 20, 0xFFFFC04A, 0xFF7A3A08, "FD");
+                  if (airShow > 0) vbar(g, 42, Math.max(0, p.getAirSupply()), p.getMaxAirSupply(), 0xFF7AD0FF, 0xFF0A3A7A, "O2");
+                  if (!all && stamina >= 100 && !p.isSprinting()) return;
+                  int x = center - 114, y = g.guiHeight() - 11;
+                  int light = exhausted ? 0x8CAAAAAA : stamina <= 25 ? 0x8CFF5A48 : 0x8CA8F080;
+                  int dark = exhausted ? 0x8C444444 : stamina <= 25 ? 0x8C5E0C0C : 0x8C1E5A24;
+                  g.renderOutline(x - 2, y - 2, 231, 9, (light & 0x00FFFFFF) | 0x50000000);
+                  for (int i = 0; i < 38; i++) {
+                      if (i < Math.ceil(stamina * 0.38f)) g.fillGradient(x + i * 6, y, x + i * 6 + 5, y + 5, light, dark);
+                      else g.fill(x + i * 6, y, x + i * 6 + 5, y + 5, 0x40181210);
+                  }
+              }
+
+              @SubscribeEvent
+              public static void hud(RenderGuiEvent.Post e) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (!active() || mc.options.hideGui || mc.screen instanceof RemnantScreen) return;
+                  GuiGraphics g = e.getGuiGraphics();
+                  bars(g, false, g.guiWidth() / 2);
+                  if (miniShow > 0) RemnantScreen.wheel(g, g.guiWidth() - 44, g.guiHeight() - 44, 36, -1, 0.75f);
+              }
+
+                  static boolean other(net.minecraft.client.gui.screens.Screen s) {
+                  return active() && s instanceof AbstractContainerScreen<?> c && !(s instanceof InventoryScreen)
+                      && !(s instanceof net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen)
+                      && c.getMenu().slots.stream().anyMatch(x -> x.container instanceof Inventory);
+              }
+
+              static int[] button(AbstractContainerScreen<?> c) {
+                  return new int[] {c.width / 2 - 70, Math.min(c.height - 22, c.getGuiTop() + c.getYSize() + 4)};
+              }
+
+              static boolean onButton(AbstractContainerScreen<?> c, double mx, double my) {
+                  int[] b = button(c);
+                  return !c.getMenu().getCarried().isEmpty()
+                      && mx >= b[0] && mx < b[0] + 140 && my >= b[1] && my < b[1] + 18;
+              }
+
+              static boolean playerSlot(AbstractContainerScreen<?> c, double mx, double my) {
+                  double x = mx - c.getGuiLeft(), y = my - c.getGuiTop();
+                  for (Slot s : c.getMenu().slots)
+                      if (s.container instanceof Inventory && x >= s.x - 1 && x < s.x + 17
+                              && y >= s.y - 1 && y < s.y + 17) return true;
+                  return false;
+              }
+
+              @SubscribeEvent
+              public static void cover(ContainerScreenEvent.Render.Foreground e) {
+                  AbstractContainerScreen<?> c = e.getContainerScreen();
+                  if (!other(c)) return;
+                  GuiGraphics g = e.getGuiGraphics();
+                  g.pose().pushPose();
+                  g.pose().translate(0, 0, 300);
+                  for (Slot s : c.getMenu().slots) {
+                      if (!(s.container instanceof Inventory)) continue;
+                      g.fill(s.x - 1, s.y - 1, s.x + 17, s.y + 17, 0xFF101010);
+                  }
+                  g.pose().popPose();
+              }
+
+              @SubscribeEvent
+              public static void draw(ScreenEvent.Render.Post e) {
+                  if (!other(e.getScreen())) return;
+                  AbstractContainerScreen<?> c = (AbstractContainerScreen<?>) e.getScreen();
+                  if (c.getMenu().getCarried().isEmpty()) return;
+                  GuiGraphics g = e.getGuiGraphics();
+                  int[] b = button(c);
+                  g.pose().pushPose();
+                  g.pose().translate(0, 0, 350);
+                  g.fillGradient(b[0], b[1], b[0] + 140, b[1] + 18, 0xF05A4119, 0xF0201808);
+                  g.renderOutline(b[0], b[1], 140, 18, 0xFFD6A046);
+                  g.drawCenteredString(Minecraft.getInstance().font, "ADD TO INVENTORY", b[0] + 70, b[1] + 5, 0xFFD6A046);
+                  g.pose().popPose();
+              }
+
+              @SubscribeEvent
+              public static void click(ScreenEvent.MouseButtonPressed.Pre e) {
+                  if (!other(e.getScreen())) return;
+                  AbstractContainerScreen<?> c = (AbstractContainerScreen<?>) e.getScreen();
+                  if (onButton(c, e.getMouseX(), e.getMouseY())) {
+                      Remnant.NET.sendToServer(new Remnant.Act(4, "", 0));
+                      e.setCanceled(true);
+                  } else if (playerSlot(c, e.getMouseX(), e.getMouseY())) {
+                      e.setCanceled(true);
+                  }
+              }
+
+              @SubscribeEvent
+              public static void release(ScreenEvent.MouseButtonReleased.Pre e) {
+                  if (!other(e.getScreen())) return;
+                  AbstractContainerScreen<?> c = (AbstractContainerScreen<?>) e.getScreen();
+                  if (onButton(c, e.getMouseX(), e.getMouseY()) || playerSlot(c, e.getMouseX(), e.getMouseY()))
+                      e.setCanceled(true);
+              }
+
+              @SubscribeEvent
+              public static void key(ScreenEvent.KeyPressed.Pre e) {
+                  if (!active() || !(e.getScreen() instanceof AbstractContainerScreen<?>)) return;
+                  for (KeyMapping k : Minecraft.getInstance().options.keyHotbarSlots)
+                      if (k.matches(e.getKeyCode(), e.getScanCode())) e.setCanceled(true);
+              }
+          }
+          EOF
+          cat > src/main/java/remnant/RemnantScreen.java <<'EOF'
+          package remnant;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.gui.screens.inventory.BookViewScreen;
+          import net.minecraft.nbt.CompoundTag;
+          import net.minecraft.nbt.ListTag;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.inventory.ClickType;
+          import net.minecraft.world.item.ItemStack;
+
+          public class RemnantScreen extends Screen {
+              static final int AMBER = 0xFFD6A046, DIM = 0xFF6E5228, DARK = 0xE0080A08;
+              static final int ROW = 40;
+              // menu slot ids: wheel ring (main, offhand, 5 more), then 10 bag slots
+              static final int[] IDS = {36, 45, 37, 38, 39, 40, 41, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18};
+              private final boolean wheel;
+              private String tab = null;
+              private double scroll = 0;
+              private int pressedSlot = -1, lastSlot = -1;
+              private long lastClick = 0;
+
+              public RemnantScreen(boolean wheel) {
+                  super(Component.literal("Inventory"));
+                  this.wheel = wheel;
+              }
+
+              @Override
+              public boolean isPauseScreen() { return false; }
+
+              private int cx() { return wheel ? width / 2 : (width - 134) / 2 + 12; }
+              private int cy() { return height / 2 + 8; }
+              private int radius() { return Math.max(56, Math.min(88, Math.min(height / 2 - 18, cx() - 50))); }
+              private int px() { return width - 128; }
+              private int top() { return height / 2 - 86; }
+
+              private int[] pos(int i) {
+                  int n = i - 7;
+                  return new int[] {px() + 32 + (n % 2) * 30, top() + 14 + (n / 2) * 28};
+              }
+
+              private boolean in(double mx, double my, int x, int y, int w, int h) {
+                  return mx >= x && mx < x + w && my >= y && my < y + h;
+              }
+
+              static int sliceAt(double dx, double dy, int radius) {
+                  double r = Math.hypot(dx, dy);
+                  if (r < radius * 0.4 || r > radius + 6) return -1;
+                  double a = (Math.toDegrees(Math.atan2(dy, dx)) + 90 + 180.0 / 7 + 720) % 360;
+                  return Math.min(6, (int) (a / (360.0 / 7)));
+              }
+
+              private int slice(double mx, double my) { return sliceAt(mx - cx(), my - cy(), radius()); }
+
+              private int slotAt(double mx, double my) {
+                  int s = slice(mx, my);
+                  if (s >= 0) return s;
+                  if (wheel || tab != null) return -1;
+                  for (int i = 7; i < IDS.length; i++) {
+                      int[] p = pos(i);
+                      if (in(mx, my, p[0], p[1], 26, 26)) return i;
+                  }
+                  return -1;
+              }
+
+              // the radial quick select, used full size here and small on the HUD
+              static void wheel(GuiGraphics g, int cx, int cy, int radius, int over, float scale) {
+                  net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+                  int hub = (int) (radius * 0.4), reach = radius + 6;
+                  for (int y = -reach; y < reach; y += 2) {
+                      int start = -reach, last = 0;
+                      for (int x = -reach; x <= reach; x += 2) {
+                          int c = 0;
+                          double r = Math.hypot(x + 1, y + 1);
+                          int k = sliceAt(x + 1, y + 1, radius);
+                          if (x < reach && k >= 0 && (r <= radius || k == 0)) {
+                              boolean edge = r > (k == 0 ? reach : radius) - 2 || r < hub + 2
+                                  || k != sliceAt(x + 4, y + 1, radius);
+                              c = edge ? 0xFF6E5228 : k == 0 ? 0xF06A4A1C : k == over ? 0xE846321A
+                                  : r > radius * 0.82 ? 0xE0141610 : 0xE0080A08;
+                          }
+                          if (c != last) {
+                              if (last != 0) g.fill(cx + start, cy + y, cx + x, cy + y + 2, last);
+                              start = x;
+                              last = c;
+                          }
+                      }
+                  }
+                  for (int k = 0; k < 7; k++) {
+                      ItemStack s = mc.player.inventoryMenu.getSlot(IDS[k]).getItem();
+                  double still = Math.toRadians(-90 + k * 360.0 / 7);
+                  if (s.isEmpty()) g.drawCenteredString(mc.font, k == 0 ? "MAIN" : k == 1 ? "OFF" : "\u00b7",
+                      cx + (int) (Math.cos(still) * radius * 0.72), cy + (int) (Math.sin(still) * radius * 0.72) - 4, 0xFF8A6A34);
+                      double a = Math.toRadians(-90 + (k + Client.spin()) * 360.0 / 7);
+                      g.pose().pushPose();
+                      g.pose().translate(cx + Math.cos(a) * radius * 0.72, cy + Math.sin(a) * radius * 0.72, 0);
+                      g.pose().scale(scale, scale, 1);
+                      g.renderItem(s, -8, -8);
+                      g.renderItemDecorations(mc.font, s, -8, -8);
+                      g.pose().popPose();
+                  }
+              }
+
+              private ItemStack stack(int i) { return minecraft.player.inventoryMenu.getSlot(IDS[i]).getItem(); }
+              private ItemStack carried() { return minecraft.player.inventoryMenu.getCarried(); }
+
+              private void clickSlot(int id, int button, ClickType type) {
+                  minecraft.gameMode.handleInventoryMouseClick(
+                      minecraft.player.inventoryMenu.containerId, id, button, type, minecraft.player);
+              }
+
+              private void box(GuiGraphics g, int x, int y, int w, int h, int fill, int line) {
+                  g.fill(x, y, x + w, y + h, fill);
+                  g.renderOutline(x, y, w, h, line);
+              }
+
+              private void button(GuiGraphics g, int x, int y, int w, String label, boolean on) {
+                  box(g, x, y, w, 14, on ? 0xF05A4119 : DARK, on ? AMBER : DIM);
+                  g.drawCenteredString(font, label, x + w / 2, y + 3, AMBER);
+              }
+
+              private void vhs(GuiGraphics g) {
+                  for (int y = 0; y < height; y += 3) g.fill(0, y, width, y + 1, 0x2A000000);
+                  g.fillGradient(0, 0, width, 26, 0x90000000, 0x00000000);
+                  g.fillGradient(0, height - 26, width, height, 0x00000000, 0x90000000);
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mx, int my, float pt) {
+                  g.fill(0, 0, width, height, 0x33000000);
+                  int over = slotAt(mx, my), r = radius();
+                  ItemStack tip = ItemStack.EMPTY;
+
+                  wheel(g, cx(), cy(), r, over, r > 70 ? 1.35f : 1.1f);
+                  ItemStack main = stack(0);
+                  g.drawCenteredString(font, "MAIN", cx(), cy() - 10, 0xFF8A6A34);
+                  String name = main.isEmpty() ? "EMPTY" : font.plainSubstrByWidth(main.getHoverName().getString(), (int) (r * 0.72));
+                  g.drawCenteredString(font, name, cx(), cy() + 2, AMBER);
+                  button(g, cx() - r - 16, cy() - 7, 14, "<", false);
+                  button(g, cx() + r + 2, cy() - 7, 14, ">", false);
+                  if (over >= 0) tip = stack(over);
+
+                  if (!wheel) {
+                      g.drawString(font, "USER_STATS", 9, 8, 0x80FF3030);
+                      g.drawString(font, "USER_STATS", 7, 8, 0x8030C8FF);
+                      g.drawString(font, "USER_STATS", 8, 8, AMBER);
+                      g.drawString(font, "\u25b6 PLAY  SP", width - 70, 8, 0xB0D8D8C8);
+                      g.fill(8, 19, width / 2 - 20, 20, DIM);
+                      g.fill(width / 2 - 14, 19, width - 8, 20, DIM);
+                      g.fillGradient(px() - 4, 24, width - 4, height - 14, 0x90101208, 0x50100A04);
+                      g.fill(px() - 6, 24, px() - 5, height - 14, DIM);
+                      g.fill(px() - 4, 24, px() + 8, 25, AMBER);
+                      g.fill(width - 5, height - 26, width - 4, height - 14, AMBER);
+                      if (tab == null) {
+                          for (int i = 7; i < IDS.length; i++) {
+                              int[] p = pos(i);
+                              g.fillGradient(p[0], p[1], p[0] + 26, p[1] + 26,
+                                  i == over ? 0xF05A4119 : 0xE0161810, 0xE0050604);
+                              g.renderOutline(p[0], p[1], 26, 26, i == over ? AMBER : DIM);
+                              g.fill(p[0], p[1], p[0] + 4, p[1] + 1, AMBER);
+                              g.renderItem(stack(i), p[0] + 5, p[1] + 5);
+                              g.renderItemDecorations(font, stack(i), p[0] + 5, p[1] + 5);
+                              if (i == over) tip = stack(i);
+                          }
+                          button(g, px() + 4, top() + 158, 38, "BOOK", false);
+                          button(g, px() + 44, top() + 158, 36, "KEYS", false);
+                          button(g, px() + 82, top() + 158, 38, "DROP", !carried().isEmpty());
+                          String t = Remnant.tabOf(carried());
+                          if (t != null) button(g, px() + 16, top() - 4, 92, t.equals("books") ? "+ ADD TO BOOKS" : "+ ADD TO KEYS", true);
+                      } else {
+                          list(g);
+                      }
+                      Client.bars(g, true, cx());
+                  }
+                  vhs(g);
+
+                  g.pose().pushPose();
+                  g.pose().translate(0, 0, 300);
+                  if (!carried().isEmpty()) {
+                      g.renderItem(carried(), mx - 8, my - 8);
+                      g.renderItemDecorations(font, carried(), mx - 8, my - 8);
+                  } else if (!tip.isEmpty()) {
+                      g.renderTooltip(font, tip, mx, my);
+                  }
+                  g.pose().popPose();
+              }
+
+              private ListTag entries() {
+                  return Remnant.clientData.getList(tab, 10);
+              }
+
+              private void list(GuiGraphics g) {
+                  ListTag l = entries();
+                  g.drawString(font, tab.equals("books") ? "BOOKS" : "KEYS", px(), top(), AMBER);
+                  button(g, px() + 102, top() - 4, 18, "<-", false);
+                  scroll = Math.max(0, Math.min(scroll, Math.max(0, l.size() * ROW - 160)));
+                  g.enableScissor(px(), top() + 14, px() + 122, top() + 174);
+                  for (int i = 0; i < l.size(); i++) {
+                      int y = top() + 14 + i * ROW - (int) scroll;
+                      CompoundTag entry = l.getCompound(i);
+                      ItemStack s = ItemStack.of(entry);
+                      box(g, px(), y, 120, ROW - 3, DARK, DIM);
+                      g.renderItem(s, px() + 3, y + 2);
+                      String name = s.getHoverName().getString();
+                      g.drawString(font, font.plainSubstrByWidth(name, 94), px() + 23, y + 6, AMBER);
+                      button(g, px() + 3, y + 20, 18, entry.getBoolean("fav") ? "\u2605" : "\u2606", entry.getBoolean("fav"));
+                      if (tab.equals("books")) button(g, px() + 24, y + 20, 34, "OPEN", false);
+                      button(g, px() + 61, y + 20, 56, "TRANSFER", false);
+                  }
+                  g.disableScissor();
+              }
+
+              @Override
+              public boolean mouseClicked(double mx, double my, int b) {
+                  if (in(mx, my, cx() - radius() - 16, cy() - 7, 14, 14)) { Client.rotate(-1); return true; }
+                  if (in(mx, my, cx() + radius() + 2, cy() - 7, 14, 14)) { Client.rotate(1); return true; }
+                  if (!wheel && tab == null) {
+                      if (in(mx, my, px() + 4, top() + 158, 38, 14)) { tab = "books"; scroll = 0; return true; }
+                      if (in(mx, my, px() + 44, top() + 158, 36, 14)) { tab = "keys"; scroll = 0; return true; }
+                      if (in(mx, my, px() + 82, top() + 158, 38, 14) && !carried().isEmpty()) {
+                          clickSlot(-999, 0, ClickType.PICKUP);
+                          return true;
+                      }
+                      if (Remnant.tabOf(carried()) != null && in(mx, my, px() + 16, top() - 4, 92, 14)) {
+                          Remnant.NET.sendToServer(new Remnant.Act(1, "", 0));
+                          return true;
+                      }
+                  } else if (!wheel) {
+                      if (in(mx, my, px() + 102, top() - 4, 18, 14)) { tab = null; return true; }
+                      if (in(mx, my, px(), top() + 14, 120, 160)) {
+                          double ly = my - (top() + 14) + scroll;
+                          int i = (int) (ly / ROW);
+                          double y = ly - i * ROW;
+                          if (i < entries().size() && y >= 20 && y < 34) {
+                              if (in(mx, 0, px() + 3, 0, 18, 1)) Remnant.NET.sendToServer(new Remnant.Act(2, tab, i));
+                              else if (in(mx, 0, px() + 61, 0, 56, 1)) Remnant.NET.sendToServer(new Remnant.Act(0, tab, i));
+                              else if (tab.equals("books") && in(mx, 0, px() + 24, 0, 34, 1)) {
+                                  ItemStack book = ItemStack.of(entries().getCompound(i));
+                                  minecraft.player.closeContainer();
+                                  minecraft.setScreen(new BookViewScreen(new BookViewScreen.WrittenBookAccess(book)));
+                              }
+                          }
+                          return true;
+                      }
+                  }
+                  pressedSlot = slotAt(mx, my);
+                  if (pressedSlot >= 0) {
+                      long now = System.currentTimeMillis();
+                      boolean twice = b == 0 && pressedSlot == lastSlot && now - lastClick < 400;
+                      lastSlot = carried().isEmpty() && !stack(pressedSlot).isEmpty() ? pressedSlot : -1;
+                      lastClick = now;
+                      clickSlot(IDS[pressedSlot], b, ClickType.PICKUP);
+                      if (twice && carried().isEmpty() && !stack(pressedSlot).isEmpty()) {
+                          ItemStack item = stack(pressedSlot).copy();
+                          pressedSlot = -1;
+                          minecraft.setScreen(new InspectScreen(item));
+                      }
+                  }
+                  return true;
+              }
+
+              @Override
+              public boolean mouseReleased(double mx, double my, int b) {
+                  int to = slotAt(mx, my);
+                  if (to >= 0 && pressedSlot >= 0 && to != pressedSlot && !carried().isEmpty())
+                      clickSlot(IDS[to], 0, ClickType.PICKUP);
+                  pressedSlot = -1;
+                  return true;
+              }
+
+              @Override
+              public boolean mouseDragged(double mx, double my, int b, double dx, double dy) {
+                  if (tab != null) scroll -= dy;
+                  return true;
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double delta) {
+                  if (tab != null && mx >= px()) scroll -= delta * 20;
+                  else if (delta != 0) Client.rotate(delta < 0 ? 1 : -1);
+                  return true;
+              }
+
+              @Override
+              public boolean keyPressed(int key, int scan, int mods) {
+                  if (minecraft.options.keyInventory.matches(key, scan)) {
+                      if (!wheel) onClose();
+                      return true;
+                  }
+                  if (key == 263 || key == 65) { Client.rotate(-1); return true; }
+                  if (key == 262 || key == 68) { Client.rotate(1); return true; }
+                  if (minecraft.options.keyDrop.matches(key, scan)) {
+                      double s = minecraft.getWindow().getGuiScaledWidth() / (double) minecraft.getWindow().getScreenWidth();
+                      int i = slotAt(minecraft.mouseHandler.xpos() * s, minecraft.mouseHandler.ypos() * s);
+                      if (i >= 0) clickSlot(IDS[i], hasControlDown() ? 1 : 0, ClickType.THROW);
+                      return true;
+                  }
+                  return super.keyPressed(key, scan, mods);
+              }
+
+              @Override
+              public boolean keyReleased(int key, int scan, int mods) {
+                  if (wheel && minecraft.options.keyInventory.matches(key, scan)) {
+                      double s = minecraft.getWindow().getGuiScaledWidth() / (double) minecraft.getWindow().getScreenWidth();
+                      int i = slice(minecraft.mouseHandler.xpos() * s, minecraft.mouseHandler.ypos() * s);
+                      if (i > 0 && carried().isEmpty() && Client.spin() == 0) clickSlot(IDS[i], 0, ClickType.SWAP);
+                      onClose();
+                      return true;
+                  }
+                  return super.keyReleased(key, scan, mods);
+              }
+
+              @Override
+              public void removed() {
+                  Client.slowMotion(false);
+              }
+
+              @Override
+              public void onClose() {
+                  minecraft.player.closeContainer();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle build --no-daemon
+      - name: Release jar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" build/libs/*.jar \
+            --repo "${{ github.repository }}" --title "Build ${{ github.run_number }}" --notes "Test build"
